@@ -14,6 +14,11 @@ VIDEO-DUBLETTEN – Installation
 
    Das ist nur einmal nötig.
 
+Hat Chrome den Download als "gefährlich" blockiert? Das ist eine
+pauschale Warnung bei neuen, nicht signierten Mac-Programmen.
+Unter chrome://downloads auf "Gefährliche Datei herunterladen"
+klicken oder die Datei mit Safari laden.
+
 Die App löscht nie Dateien. Dubletten werden nur verschoben und
 können mit "Rückgängig" zurückgeholt werden. Bitte trotzdem vor dem
 Aufräumen wichtiger Sammlungen eine Sicherung anlegen.

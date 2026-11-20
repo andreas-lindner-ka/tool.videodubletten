@@ -29,6 +29,8 @@ Voraussetzung: macOS 11 (Big Sur) oder neuer. Es muss nichts zusätzlich install
 
 ## Installation
 
+> **Hinweis zum Download:** Chrome warnt bei neuen, (noch) nicht bei Apple signierten Mac-Programmen manchmal mit „Gefährlicher Download blockiert“. Das ist eine pauschale Vorsichtsmaßnahme. In dem Fall unter `chrome://downloads` beim Eintrag auf **„Gefährliche Datei herunterladen“** klicken – oder die Datei mit Safari laden.
+
 1. DMG-Datei öffnen und **Video-Dubletten** auf **Programme** ziehen.
 2. Video-Dubletten im Programme-Ordner doppelklicken.
 3. Beim ersten Start meldet macOS, dass die App nicht überprüft werden kann. Das liegt daran, dass sie (noch) nicht bei Apple signiert ist – sie ist trotzdem sicher, der vollständige Quellcode liegt hier im Repository.
