@@ -1,0 +1,22 @@
+VIDEO-DUBLETTEN – Installation
+==============================
+
+1. "Video-Dubletten" auf den Ordner "Programme" ziehen.
+
+2. Video-Dubletten im Programme-Ordner doppelklicken.
+
+3. Beim ersten Start meldet macOS, dass die App nicht überprüft
+   werden kann (sie ist noch nicht bei Apple signiert):
+
+   - Meldung mit "Fertig" bzw. "Abbrechen" schließen
+   - Systemeinstellungen → Datenschutz & Sicherheit öffnen
+   - ganz unten bei "Video-Dubletten" auf "Dennoch öffnen" klicken
+
+   Das ist nur einmal nötig.
+
+Die App löscht nie Dateien. Dubletten werden nur verschoben und
+können mit "Rückgängig" zurückgeholt werden. Bitte trotzdem vor dem
+Aufräumen wichtiger Sammlungen eine Sicherung anlegen.
+
+Anleitung, Fragen & neueste Version:
+https://github.com/andreas-lindner-ka/tool.videodubletten

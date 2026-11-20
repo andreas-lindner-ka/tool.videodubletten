@@ -1,0 +1,7 @@
+dist/
+__pycache__/
+*.pyc
+*.db
+dubletten.html
+dubletten.csv
+.DS_Store

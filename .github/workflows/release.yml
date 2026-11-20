@@ -1,0 +1,76 @@
+name: Release
+
+# Neue Version veröffentlichen:  git tag v1.0.0 && git push origin v1.0.0
+# (oder in GitHub Desktop: Repository → Create Tag… und dann pushen)
+# Manuell testen ohne Release: Actions → Release → "Run workflow"
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15          # Apple-Chip (arm64)
+            label: Apple-Chip
+          - runner: macos-15-intel    # Intel (x86_64), letzter Intel-Runner, bis Aug. 2027
+            label: Intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version bestimmen
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=test-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: App + DMG bauen (inkl. Selbsttest)
+        run: |
+          chmod +x build.sh scripts/package_macos.sh macos/launcher.sh
+          scripts/package_macos.sh "${{ steps.v.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.label }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    name: GitHub-Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: "*.dmg"
+          body: |
+            ## Download
+
+            | Mac | Datei |
+            |---|---|
+            | Mac mit Apple-Chip (M1, M2, M3, M4 …) | `…-Apple-Chip.dmg` |
+            | Mac mit Intel-Prozessor | `…-Intel.dmg` |
+
+            Welcher Mac? Apple-Menü  → „Über diesen Mac“ → Zeile „Chip“ (= Apple-Chip) oder „Prozessor“ (= Intel).
+
+            **Erster Start:** Die App ist nicht von Apple signiert. macOS meldet beim ersten Öffnen, dass der Entwickler nicht überprüft werden kann.
+            → Systemeinstellungen → Datenschutz & Sicherheit → ganz unten bei „Video-Dubletten“ auf **„Dennoch öffnen“** klicken.
+            Ausführliche Anleitung: siehe README.
