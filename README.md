@@ -12,6 +12,8 @@ Video-Dubletten vergleicht nicht Dateinamen oder Prüfsummen, sondern den **Bild
 - gekürzt sind (Vor- oder Abspann fehlt),
 - schwarze Balken haben.
 
+<p align="center"><img src="docs/screenshots/ergebnis.png" width="820" alt="Ergebnisansicht: Dubletten-Gruppen mit Vorschaubildern, beste Version grün markiert"></p>
+
 Für jede Gruppe schlägt die App die beste Version vor (höchste Auflösung, dann Länge und Bitrate). Die übrigen Kopien kannst du mit einem Klick in einen Sortier-Ordner verschieben – und jederzeit zurückholen. **Es wird nie etwas gelöscht.** Alles läuft lokal auf deinem Mac, es werden keine Daten verschickt.
 
 ## Download
@@ -49,6 +51,8 @@ xattr -dr com.apple.quarantine /Applications/Video-Dubletten.app
 </details>
 
 ## Benutzung
+
+<p align="center"><img src="docs/screenshots/fortschritt.png" width="820" alt="Ordner wählen, Einstellungen und Fortschrittsbalken mit Restzeit"></p>
 
 1. **＋ Ordner hinzufügen…** – einen oder mehrere Ordner mit Videos wählen. Externe Festplatten findest du unter **Externe Laufwerke…**.
 2. **Dubletten suchen** – ein Fortschrittsbalken zeigt, wie weit die Analyse ist, und wie lange es noch dauert.
@@ -100,7 +104,7 @@ python3 video_dubletten.py --rueckgaengig ~/Dubletten/verschoben.csv
 python3 video_dubletten.py --help
 ```
 
-**Funktionsweise:** Aus jedem Video wird alle 2 Sekunden ein Bild entnommen, schwarze Balken werden entfernt und ein 64-Bit-Perceptual-Hash (DCT) berechnet. Kandidatenpaare werden per Locality-Sensitive Hashing gefunden und dann genau verglichen: Zwei Videos gelten als Dublette, wenn sich mindestens 60 % ihrer Bilder gegenseitig entsprechen.
+**Funktionsweise:** Aus jedem Video wird jede Sekunde ein Bild entnommen, schwarze Balken werden entfernt und ein 64-Bit-Perceptual-Hash (DCT) berechnet. Kandidatenpaare werden per Locality-Sensitive Hashing gefunden und dann genau verglichen: Zwei Videos gelten als Dublette, wenn sich mindestens 60 % ihrer Bilder gegenseitig entsprechen.
 
 ## Lizenz
 

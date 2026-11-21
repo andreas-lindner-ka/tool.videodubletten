@@ -599,8 +599,8 @@ def main():
         description="Findet inhaltliche Video-Dubletten (unabhängig von Name, Auflösung, Länge).",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("Beispiele:")[1])
     ap.add_argument("ordner", nargs="*", help="Ordner (oder Dateien) mit Videos")
-    ap.add_argument("--fps", type=float, default=0.5,
-                    help="Bilder pro Sekunde für den Vergleich (Standard 0.5 = alle 2 s)")
+    ap.add_argument("--fps", type=float, default=1.0,
+                    help="Bilder pro Sekunde für den Vergleich (Standard 1 = jede Sekunde)")
     ap.add_argument("--schnell", action="store_true",
                     help="nur Keyframes dekodieren: viel schneller, etwas ungenauer")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2),
