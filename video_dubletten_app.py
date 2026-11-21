@@ -364,6 +364,29 @@ class Handler(BaseHTTPRequestHandler):
             s["last_log"] = log
             save_settings(s)
             return self.send(200, {"moved": moved, "failed": failed, "log": log, "target": target})
+        if path == "/api/reset":
+            if JOB.running:
+                return self.send(409, {"error": "Bitte zuerst die laufende Suche abbrechen."})
+            level = data.get("level", "ergebnis")
+            for f in (RESULT, RESULT + ".neu"):
+                if os.path.exists(f):
+                    os.remove(f)
+            if level in ("alles", "cache"):
+                keep_log = load_settings().get("last_log")   # "Rückgängig" soll weiter gehen
+                if os.path.exists(SETTINGS):
+                    os.remove(SETTINGS)
+                if keep_log:
+                    s2 = load_settings(); s2["last_log"] = keep_log; save_settings(s2)
+                shutil.rmtree(os.path.join(SUPPORT, "thumbs"), ignore_errors=True)
+                os.makedirs(os.path.join(SUPPORT, "thumbs"), exist_ok=True)
+            if level == "cache":
+                for f in ("cache.db", "dubletten.csv", "dubletten.html"):
+                    fp = os.path.join(SUPPORT, f)
+                    if os.path.exists(fp):
+                        os.remove(fp)
+            with JOB.lock:
+                JOB.reset()
+            return self.send(200, {"ok": True, "settings": load_settings()})
         if path == "/api/undo":
             log = s.get("last_log")
             if not log or not os.path.exists(log):
@@ -388,7 +411,7 @@ PAGE = r"""<!DOCTYPE html>
 :root{--bg:#f5f5f7;--card:#fff;--fg:#1d1d1f;--mut:#86868b;--line:#e5e5ea;--acc:#0a84ff;
 --ok:#28a745;--okbg:#eaf7ee;--warn:#d98a00;--red:#d70015;--bar:#e8e8ed}
 @media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--card:#2c2c2e;--fg:#f5f5f7;--mut:#98989d;
---line:#3a3a3c;--okbg:#1f3326;--bar:#3a3a3c}}
+--line:#3a3a3c;--okbg:#1f3326;--bar:#3a3a3c;--red:#ff6961}}
 *{box-sizing:border-box}
 body{margin:0;font:13px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;
 background:var(--bg);color:var(--fg);-webkit-font-smoothing:antialiased}
@@ -452,6 +475,11 @@ input[type=checkbox]{width:16px;height:16px}
 .empty{color:var(--mut);text-align:center;padding:30px}
 .msg{white-space:pre-wrap;color:var(--red);margin-top:8px}
 details summary{cursor:pointer;color:var(--mut);margin:16px 0 8px}
+.resetbox{margin-top:12px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.ropt{display:grid;grid-template-columns:250px 1fr;gap:14px;align-items:start;padding:10px 0;border-bottom:1px solid var(--line);font-size:12.5px}
+.ropt button{width:100%}
+.ropt.warn{background:color-mix(in srgb,var(--red) 7%,transparent);margin:0 -14px;padding:10px 14px;border-bottom:none}
+@media (max-width:700px){.ropt{grid-template-columns:1fr}}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1d1d1f;color:#fff;
 padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .3s;pointer-events:none;z-index:9;max-width:80%}
 .toast.on{opacity:.95}
@@ -464,8 +492,32 @@ padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .3s;pointer-ev
   <div class="row">
     <button onclick="addFolders()">＋ Ordner hinzufügen…</button>
     <button onclick="showVolumes()">Externe Laufwerke…</button>
+    <button onclick="toggleReset()" style="margin-left:auto">↺ Zurücksetzen…</button>
   </div>
   <div class="chips" id="vols"></div>
+  <div class="resetbox" id="resetbox" hidden>
+    <b>Was soll zurückgesetzt werden?</b>
+    <div class="ropt">
+      <button onclick="doReset('ergebnis')">Nur Ergebnis verwerfen</button>
+      <div><b>Leert die Ergebnisliste.</b> Ordnerliste und Einstellungen bleiben, ebenso alle bereits analysierten Videos.
+        Ein neuer Klick auf „Dubletten suchen“ ist danach in wenigen Sekunden fertig.</div>
+    </div>
+    <div class="ropt">
+      <button onclick="doReset('alles')">Alles zurücksetzen</button>
+      <div><b>Startet die Oberfläche wie neu:</b> Ordnerliste, Einstellungen, Ergebnis und Vorschaubilder werden gelöscht.
+        Bereits analysierte Videos bleiben gespeichert und müssen nicht neu eingelesen werden.</div>
+    </div>
+    <div class="ropt warn">
+      <button class="danger" onclick="doReset('cache')">Alles inkl. Analyse-Zwischenspeicher</button>
+      <div><b>⚠️ Kompletter Neustart.</b> Wie „Alles zurücksetzen“, zusätzlich wird die gespeicherte Analyse aller Videos gelöscht.
+        Beim nächsten Suchen wird <b>jedes Video neu eingelesen</b> – bei großen Sammlungen dauert das viele Stunden.
+        Nur nötig, wenn Ergebnisse offensichtlich falsch sind oder viel Speicherplatz frei werden soll.</div>
+    </div>
+    <div class="row" style="margin-top:10px;align-items:center">
+      <button onclick="toggleReset()">Abbrechen</button>
+      <span class="dir">In allen Fällen gilt: Deine Videos werden nicht angefasst, und „Rückgängig“ für bereits verschobene Dateien funktioniert weiterhin.</span>
+    </div>
+  </div>
   <h2 style="margin-top:18px">Einstellungen</h2>
   <div class="settings">
     <label title="Wie viel Bildinhalt übereinstimmen muss">Strenge
@@ -532,6 +584,20 @@ async function setS(){
 }
 async function start(){ try { await api('/api/start', {}); gone.clear(); poll(true) } catch(e){ alert(e.message) } }
 async function stop(){ await api('/api/stop', {}) }
+function toggleReset(){ $('resetbox').hidden = !$('resetbox').hidden }
+async function doReset(level){
+  const msg = {ergebnis:'Das angezeigte Ergebnis verwerfen?',
+               alles:'Ordnerliste, Einstellungen, Ergebnis und Vorschaubilder zurücksetzen?',
+               cache:'Wirklich ALLES inkl. Analyse-Zwischenspeicher löschen?\n\nBeim nächsten Suchen wird jedes Video neu eingelesen – bei großen Sammlungen dauert das viele Stunden.'}[level];
+  if (!confirm(msg)) return;
+  try {
+    const r = await api('/api/reset', {level});
+    R = null; gone.clear(); lastPhase = null; shown = 50;
+    $('results').innerHTML = ''; $('vols').innerHTML = ''; $('resetbox').hidden = true;
+    S = r.settings; renderSettings(); poll(true);
+    toast(level === 'ergebnis' ? 'Ergebnis verworfen' : 'Zurückgesetzt');
+  } catch(e){ alert(e.message) }
+}
 
 const PH = {suche:'Suche Videodateien …', analyse:'Analysiere Videos …', vergleich:'Vergleiche Videos …',
   fertig:'Fertig', abgebrochen:'Abgebrochen', fehler:'Fehler', bereit:'Bereit'};

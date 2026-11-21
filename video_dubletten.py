@@ -391,31 +391,44 @@ def group_pairs(vids, pairs, args):
             x = parent[x]
         return x
 
+    def similar_length(i, j):
+        """Laufzeiten weichen höchstens 10 % voneinander ab."""
+        a, b = vids[i].meta["duration"], vids[j].meta["duration"]
+        return a > 0 and b > 0 and min(a, b) / max(a, b) >= 0.9
+
     dup_pairs, part_pairs = [], []
     for i, j, ca, cb in pairs:
         if min(ca, cb) >= args.schwelle:
-            dup_pairs.append((i, j, ca, cb))
+            dup_pairs.append((i, j, ca, cb, min(ca, cb)))
+            parent[find(i)] = find(j)
+        elif max(ca, cb) >= args.teil and similar_length(i, j):
+            # gleich lang und eines steckt fast komplett im anderen
+            # (z. B. gleiche Aufnahme, andere Bitrate) -> Dublette
+            dup_pairs.append((i, j, ca, cb, max(ca, cb)))
             parent[find(i)] = find(j)
         elif max(ca, cb) >= args.teil:
             part_pairs.append((i, j, ca, cb))
 
     groups = defaultdict(list)
-    for i, _, _, _ in dup_pairs:
+    for i, j, *_ in dup_pairs:
         groups[find(i)].append(i)
-    for _, j, _, _ in dup_pairs:
         groups[find(j)].append(j)
     sim = {}
-    for i, j, ca, cb in dup_pairs:
-        sim[(i, j)] = sim[(j, i)] = min(ca, cb)
+    for i, j, ca, cb, s in dup_pairs:
+        sim[(i, j)] = sim[(j, i)] = s
 
-    def quality(i):
+    def quality(i, max_dur):
         m = vids[i].meta
         px = m["width"] * m["height"] * m.get("area", 1.0)   # Pixel ohne schwarze Balken
-        return (round(px, -3), round(m["duration"]), m["bitrate"], vids[i].size)
+        # Laufzeiten innerhalb 2 % gelten als gleich -> dann entscheidet die Bitrate
+        dur = 1.0 if max_dur <= 0 or m["duration"] >= 0.98 * max_dur else m["duration"] / max_dur
+        return (round(px, -3), dur, m["bitrate"], vids[i].size)
 
     result = []
     for members in groups.values():
-        members = sorted(set(members), key=quality, reverse=True)
+        members = set(members)
+        max_dur = max(vids[i].meta["duration"] for i in members)
+        members = sorted(members, key=lambda i: quality(i, max_dur), reverse=True)
         keep = members[0]
         rows = []
         for i in members:

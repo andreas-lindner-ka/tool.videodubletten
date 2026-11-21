@@ -65,6 +65,8 @@ Tipps:
 - Die erste Analyse einer großen Sammlung kann Stunden dauern – am besten über Nacht laufen lassen. Bricht sie ab, macht der nächste Lauf dort weiter; bereits analysierte Videos werden nicht neu eingelesen.
 - **Strenge** in den Einstellungen höher stellen, wenn Videos fälschlich als Dubletten erkannt werden (z. B. Serienfolgen mit gleichem Vorspann); niedriger, wenn Dubletten übersehen werden.
 - **Schnellmodus**: deutlich schneller, findet aber nicht alle Dubletten.
+- **↺ Zurücksetzen…** verwirft das Ergebnis oder setzt Ordnerliste und Einstellungen zurück. Wahlweise wird auch der Analyse-Zwischenspeicher gelöscht, dann werden alle Videos neu eingelesen.
+- **Ausschnitte / Teile** (ein kurzer Clip steckt in einem längeren Video) werden nur angezeigt, nicht verschoben – das ist keine echte Kopie.
 
 ## Fragen
 
@@ -104,7 +106,7 @@ python3 video_dubletten.py --rueckgaengig ~/Dubletten/verschoben.csv
 python3 video_dubletten.py --help
 ```
 
-**Funktionsweise:** Aus jedem Video wird jede Sekunde ein Bild entnommen, schwarze Balken werden entfernt und ein 64-Bit-Perceptual-Hash (DCT) berechnet. Kandidatenpaare werden per Locality-Sensitive Hashing gefunden und dann genau verglichen: Zwei Videos gelten als Dublette, wenn sich mindestens 60 % ihrer Bilder gegenseitig entsprechen.
+**Funktionsweise:** Aus jedem Video wird jede Sekunde ein Bild entnommen, schwarze Balken werden entfernt und ein 64-Bit-Perceptual-Hash (DCT) berechnet. Kandidatenpaare werden per Locality-Sensitive Hashing gefunden und dann genau verglichen: Zwei Videos gelten als Dublette, wenn sich mindestens 60 % ihrer Bilder gegenseitig entsprechen – oder wenn sie etwa gleich lang sind (±10 %) und eines zu mindestens 80 % im anderen steckt (z. B. dieselbe Aufnahme mit anderer Bitrate). Behalten wird die Version mit der höchsten Auflösung, bei gleicher Auflösung und Länge die mit der höheren Bitrate.
 
 ## Lizenz
 
