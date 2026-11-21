@@ -717,7 +717,8 @@ def main():
         f.write(str(port))
     url = f"http://127.0.0.1:{port}/"
     print(f"Video-Dubletten läuft auf {url}  (Beenden: Fenster schließen oder Ctrl+C)")
-    if "--kein-fenster" not in sys.argv:
+    # --kein-fenster oder VIDEO_DUBLETTEN_KEIN_FENSTER=1: nur Server (für automatische Tests)
+    if "--kein-fenster" not in sys.argv and not os.environ.get("VIDEO_DUBLETTEN_KEIN_FENSTER"):
         open_window(url)
 
     def watchdog():

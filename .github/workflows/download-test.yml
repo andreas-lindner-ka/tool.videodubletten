@@ -1,0 +1,128 @@
+name: Download-Test
+
+# Simuliert, was ein Nutzer erlebt: Release-DMG herunterladen, App mit der
+# Download-Markierung ("Quarantäne") versehen, nach /Applications kopieren und
+# die mitgelieferten Programme (Python, numpy, ffmpeg) starten.
+#
+# Läuft automatisch nach jedem erfolgreichen Release und lässt sich unter
+# Actions → Download-Test → "Run workflow" von Hand starten.
+#
+# Nicht prüfbar (kein Bildschirm): der Klick auf "Dennoch öffnen".
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release-Tag (leer = neueste Version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test ${{ matrix.label }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            label: Apple-Chip
+          - runner: macos-15-intel
+            label: Intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APP: /Applications/Video-Dubletten.app
+    steps:
+      - name: Release-DMG herunterladen
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ] && [ "${{ github.event_name }}" = "workflow_run" ]; then
+            TAG="${{ github.event.workflow_run.head_branch }}"
+          fi
+          mkdir -p dl && cd dl
+          gh release download ${TAG:+"$TAG"} -R "$GITHUB_REPOSITORY" -p "*-${{ matrix.label }}.dmg"
+          ls -la
+          echo "DMG=$PWD/$(ls *.dmg | head -1)" >> "$GITHUB_ENV"
+          echo "### ${{ matrix.label }}: $(ls *.dmg)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wie ein Browser-Download markieren und installieren
+        run: |
+          Q="0081;$(printf %x "$(date +%s)");Google Chrome;$(uuidgen)"
+          xattr -w com.apple.quarantine "$Q" "$DMG"
+          MNT=$(hdiutil attach -nobrowse -readonly "$DMG" | awk -F'\t' '/\/Volumes\//{print $NF}' | tail -1)
+          echo "Eingehängt: $MNT"; ls -la "$MNT"
+          ditto "$MNT/Video-Dubletten.app" "$APP"
+          hdiutil detach "$MNT" -quiet
+          # Sicherstellen, dass ALLES markiert ist (wie nach Finder-Kopie aus markiertem DMG)
+          find "$APP" -print0 | xargs -0 xattr -w com.apple.quarantine "$Q"
+          echo "Quarantäne-Markierung der mitgelieferten Programme:"
+          for f in "$APP/Contents/Resources/python/bin/python3" "$APP/Contents/Resources/bin/ffmpeg" "$APP/Contents/Resources/bin/ffprobe"; do
+            echo "  $(basename "$f"): $(xattr -p com.apple.quarantine "$f")"
+          done
+
+      - name: Gatekeeper-Einschätzung (nur Info)
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          spctl --assess --type execute -vv "$APP" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mitgelieferte Programme starten
+        run: |
+          R="$APP/Contents/Resources"
+          fail=0
+          check() {
+            local name="$1"; shift
+            set +e; out=$("$@" 2>&1); rc=$?; set -e
+            if [ $rc -eq 0 ]; then
+              echo "✅ $name" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              hint=""; [ $rc -eq 137 ] && hint=" – von macOS beendet (SIGKILL)"
+              echo "❌ $name: Exit-Code $rc$hint" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "$out" | tail -5
+              fail=1
+            fi
+          }
+          check "ffmpeg startet"          "$R/bin/ffmpeg" -hide_banner -version
+          check "ffprobe startet"         "$R/bin/ffprobe" -hide_banner -version
+          check "Python startet"          "$R/python/bin/python3" -c "import sys; print(sys.version)"
+          check "numpy lädt"              "$R/python/bin/python3" -c "import numpy; print(numpy.__version__)"
+          check "SQLite/HTTP-Module laden" "$R/python/bin/python3" -c "import sqlite3, http.server, concurrent.futures"
+          exit $fail
+
+      - name: Dubletten-Erkennung mit der installierten App
+        run: |
+          R="$APP/Contents/Resources"; T="$RUNNER_TEMP/st"; mkdir -p "$T/videos"
+          "$R/bin/ffmpeg" -v error -f lavfi -i "mandelbrot=s=320x240:rate=25" -t 20 -pix_fmt yuv420p "$T/videos/original.mp4"
+          "$R/bin/ffmpeg" -v error -ss 3 -i "$T/videos/original.mp4" -vf scale=160:120 "$T/videos/kopie_klein.mkv"
+          PATH="$R/bin:$PATH" PYTHONNOUSERSITE=1 "$R/python/bin/python3" "$R/video_dubletten.py" "$T/videos" \
+            --min-mb 0 --db "$T/t.db" --bericht "$T/b.html" --kein-html --ergebnis-json "$T/r.json" --jobs 2
+          "$R/python/bin/python3" -c "
+          import json; r = json.load(open('$T/r.json'))
+          assert len(r['groups']) == 1 and len(r['groups'][0]['files']) == 2, r"
+          echo "✅ Dubletten-Erkennung funktioniert" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: App über ihren Starter starten (Oberfläche/Server)
+        run: |
+          export VIDEO_DUBLETTEN_KEIN_FENSTER=1
+          "$APP/Contents/MacOS/Video-Dubletten" &
+          PORTFILE="$HOME/Library/Application Support/Video-Dubletten/port.txt"
+          for i in $(seq 1 30); do
+            if [ -f "$PORTFILE" ] && curl -fsS "http://127.0.0.1:$(cat "$PORTFILE")/ping" | grep -q video-dubletten; then
+              echo "✅ Oberfläche antwortet (Port $(cat "$PORTFILE"))" | tee -a "$GITHUB_STEP_SUMMARY"
+              kill %1 2>/dev/null || true
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "❌ Oberfläche antwortet nicht" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat "$HOME/Library/Logs/Video-Dubletten.log" 2>/dev/null | tail -20
+          exit 1
