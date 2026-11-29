@@ -76,12 +76,13 @@ class Job:
         self.log = []
         self.message = ""
         self.started = None
+        self.mode = "voll"
 
     def snapshot(self):
         with self.lock:
             return {k: getattr(self, k) for k in (
                 "running", "phase", "done", "total", "bytes_done", "bytes_total", "found",
-                "cached", "eta", "file", "message", "started")} | {
+                "cached", "eta", "file", "message", "started", "mode")} | {
                 "errors": self.errors[-50:], "error_count": len(self.errors), "log": self.log[-12:]}
 
 
@@ -89,17 +90,25 @@ JOB = Job()
 LAST_PING = time.time()
 
 
-def run_job(settings):
+def base_cmd(settings):
     cmd = [sys.executable, "-u", CLI, *settings["folders"],
            "--db", os.path.join(SUPPORT, "cache.db"),
            "--bericht", os.path.join(SUPPORT, "dubletten.html"),
-           "--kein-html", "--json-fortschritt", "--ergebnis-json", RESULT + ".neu",
+           "--kein-html", "--json-fortschritt",
            "--schwelle", str(settings["schwelle"]), "--min-mb", str(settings["min_mb"])]
     if settings.get("schnell"):
         cmd.append("--schnell")
+    return cmd
+
+
+def run_job(settings, mode="voll"):
+    """mode 'voll' = analysieren + vergleichen, 'vorlaeufig' = nur bereits Analysiertes vergleichen."""
+    cmd = base_cmd(settings) + ["--ergebnis-json", RESULT + ".neu"]
+    if mode == "vorlaeufig":
+        cmd.append("--ohne-analyse")
     with JOB.lock:
         JOB.reset()
-        JOB.running, JOB.phase, JOB.started = True, "suche", time.time()
+        JOB.running, JOB.phase, JOB.started, JOB.mode = True, "suche", time.time(), mode
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1, start_new_session=True)
@@ -137,10 +146,57 @@ def run_job(settings):
             os.replace(RESULT + ".neu", RESULT)
             JOB.phase = "fertig"
         elif JOB.phase == "abgebrochen":
-            JOB.message = "Abgebrochen – bisher analysierte Videos sind gespeichert."
+            JOB.message = ("Abgebrochen – bisher analysierte Videos sind gespeichert. "
+                           "Beim nächsten „Dubletten suchen“ geht es dort weiter.")
         else:
             JOB.phase = "fehler"
             JOB.message = "\n".join(JOB.log[-6:]) or f"Fehlercode {rc}"
+    refresh_status(settings)
+
+
+# --------------------------------------------------------------------------
+# Analyse-Stand (wie viele Videos sind schon analysiert?)
+# --------------------------------------------------------------------------
+
+STATUS = {"busy": False, "data": None, "error": None, "time": None}
+STATUS_LOCK = threading.Lock()
+STATUS_GEN = [0]
+
+
+def refresh_status(settings=None):
+    """Ermittelt im Hintergrund den Analyse-Stand für die aktuelle Ordnerliste."""
+    settings = settings or load_settings()
+    with STATUS_LOCK:
+        STATUS_GEN[0] += 1
+        gen = STATUS_GEN[0]
+        if not settings.get("folders"):
+            STATUS.update(busy=False, data=None, error=None, time=None)
+            return
+        STATUS["busy"] = True
+
+    def work():
+        data, err = None, None
+        missing = [f for f in settings["folders"] if not os.path.exists(f)]
+        if missing:
+            err = "Nicht gefunden (Laufwerk angeschlossen?): " + ", ".join(missing)
+        else:
+            try:
+                p = subprocess.run(base_cmd(settings) + ["--stand"], capture_output=True,
+                                   text=True, timeout=1800)
+                for line in p.stdout.splitlines():
+                    if line.startswith("@@"):
+                        d = json.loads(line[2:])
+                        if d.get("phase") == "stand":
+                            data = d["stand"]
+                if data is None:
+                    err = (p.stdout + p.stderr).strip().splitlines()[-1:] or ["unbekannter Fehler"]
+                    err = err[0]
+            except Exception as e:
+                err = str(e)
+        with STATUS_LOCK:
+            if gen == STATUS_GEN[0]:          # nur das neueste Ergebnis zählt
+                STATUS.update(busy=False, data=data, error=err, time=time.time())
+    threading.Thread(target=work, daemon=True).start()
 
 
 def stop_job():
@@ -286,8 +342,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, {"error": "forbidden"})
         if u.path == "/api/state":
             LAST_PING = time.time()
+            with STATUS_LOCK:
+                stand = dict(STATUS)
             return self.send(200, {"job": JOB.snapshot(), "settings": load_settings(),
-                                   "has_result": os.path.exists(RESULT)})
+                                   "has_result": os.path.exists(RESULT),
+                                   "result_mtime": os.path.getmtime(RESULT) if os.path.exists(RESULT) else None,
+                                   "stand": stand})
         if u.path == "/api/result":
             if not os.path.exists(RESULT):
                 return self.send(200, {})
@@ -321,14 +381,18 @@ class Handler(BaseHTTPRequestHandler):
                 if f not in s["folders"]:
                     s["folders"].append(f)
             save_settings(s)
+            refresh_status(s)
             return self.send(200, s)
         if path == "/api/volumes":
             return self.send(200, {"volumes": volumes()})
         if path == "/api/settings":
+            changed = any(k in data and data[k] != s.get(k) for k in ("folders", "schnell", "min_mb"))
             for k in ("folders", "schwelle", "schnell", "min_mb"):
                 if k in data:
                     s[k] = data[k]
             save_settings(s)
+            if changed and not JOB.running:
+                refresh_status(s)
             return self.send(200, s)
         if path == "/api/start":
             if JOB.running:
@@ -341,7 +405,12 @@ class Handler(BaseHTTPRequestHandler):
             for tool in ("ffmpeg", "ffprobe"):
                 if not shutil.which(tool):
                     return self.send(400, {"error": f"{tool} fehlt. Bitte nach ~/bin kopieren (siehe README)."})
-            threading.Thread(target=run_job, args=(s,), daemon=True).start()
+            mode = "vorlaeufig" if data.get("vorlaeufig") else "voll"
+            threading.Thread(target=run_job, args=(s, mode), daemon=True).start()
+            return self.send(200, {"ok": True})
+        if path == "/api/status":
+            if not JOB.running:
+                refresh_status(s)
             return self.send(200, {"ok": True})
         if path == "/api/stop":
             stop_job()
@@ -386,6 +455,7 @@ class Handler(BaseHTTPRequestHandler):
                         os.remove(fp)
             with JOB.lock:
                 JOB.reset()
+            refresh_status()
             return self.send(200, {"ok": True, "settings": load_settings()})
         if path == "/api/undo":
             log = s.get("last_log")
@@ -480,6 +550,14 @@ details summary{cursor:pointer;color:var(--mut);margin:16px 0 8px}
 .ropt button{width:100%}
 .ropt.warn{background:color-mix(in srgb,var(--red) 7%,transparent);margin:0 -14px;padding:10px 14px;border-bottom:none}
 @media (max-width:700px){.ropt{grid-template-columns:1fr}}
+.stand .big{font-size:15px} .stand .big b{font-size:20px}
+.stand .bar>div{background:var(--ok)}
+.sfold{list-style:none;margin:8px 0 0;padding:0;font-size:12px}
+.sfold li{display:grid;grid-template-columns:minmax(160px,max-content) minmax(120px,320px) 44px;gap:10px;align-items:center;padding:3px 0}
+.sfold .bar{margin:0;height:6px}
+.hint{margin-top:10px;padding:8px 12px;border-radius:8px;font-size:12.5px;
+background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.prelim{border-left:4px solid var(--warn)}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1d1d1f;color:#fff;
 padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .3s;pointer-events:none;z-index:9;max-width:80%}
 .toast.on{opacity:.95}
@@ -540,6 +618,12 @@ padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .3s;pointer-ev
   <div class="msg" id="pmsg"></div>
 </section>
 
+<section class="card stand" id="stand" hidden>
+  <div class="row"><h2 style="flex:1;margin:0">Analyse-Stand</h2>
+    <button id="standRefresh" onclick="refreshStand()" title="Neu zählen">↻ Aktualisieren</button></div>
+  <div id="standBody" style="margin-top:8px"></div>
+</section>
+
 <section id="results"></section>
 </main>
 <div class="toast" id="toast"></div>
@@ -582,7 +666,49 @@ async function setS(){
   $('schwelleV').textContent = Math.round($('schwelle').value*100)+' %';
   S = await api('/api/settings', {schwelle:+$('schwelle').value, schnell:$('schnell').checked, min_mb:+$('minmb').value});
 }
-async function start(){ try { await api('/api/start', {}); gone.clear(); poll(true) } catch(e){ alert(e.message) } }
+async function start(vorlaeufig){
+  try { await api('/api/start', {vorlaeufig: !!vorlaeufig}); gone.clear(); poll(true) } catch(e){ alert(e.message) } }
+async function refreshStand(){ try { await api('/api/status', {}); poll() } catch(e){ alert(e.message) } }
+const num = n => Number(n||0).toLocaleString('de-DE');
+function renderStand(st, job){
+  const el = $('stand');
+  if (job.running || (!st.data && !st.busy && !st.error)) { el.hidden = true; setStartLabel(null); return }
+  el.hidden = false;
+  $('standRefresh').disabled = st.busy;
+  const d = st.data;
+  let h = '';
+  if (st.busy) h += '<div class="dir">Zähle analysierte Videos …</div>';
+  if (st.error && !st.busy) h += `<div class="msg">${esc(st.error)}</div>`;
+  if (d && !st.busy) {
+    const pct = d.gesamt ? d.analysiert / d.gesamt * 100 : 0;
+    h += `<div class="big"><b>${num(d.analysiert)}</b> von ${num(d.gesamt)} Videos analysiert`
+       + (d.offen ? ` · <b>${num(d.offen)}</b> noch offen` : '')
+       + (d.fehler ? ` · ${num(d.fehler)} nicht lesbar` : '') + `</div>
+       <div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div>`;
+    if (d.ordner && d.ordner.length > 1)
+      h += '<ul class="sfold">' + d.ordner.map(o => {
+        const q = o.gesamt ? o.analysiert / o.gesamt * 100 : 0;
+        return `<li><span class="dir" title="${esc(o.ordner)}">📁 ${esc(base(o.ordner) || o.ordner)} · ${num(o.analysiert)} / ${num(o.gesamt)}</span>
+          <div class="bar"><div style="width:${q.toFixed(1)}%"></div></div><span class="dir">${Math.round(q)} %</span></li>`
+      }).join('') + '</ul>';
+    if (d.andere)
+      h += `<div class="hint">⚠️ <b>${num(d.andere)} Videos</b> wurden schon einmal mit einer anderen Einstellung
+        (Schnellmodus an/aus) analysiert und zählen deshalb als offen. Stellst du die frühere Einstellung wieder ein,
+        sind sie sofort wieder verfügbar – sonst werden sie neu eingelesen.</div>`;
+    if (d.offen && d.analysiert >= 2)
+      h += `<div class="row" style="margin-top:12px"><button onclick="start(true)">Bisherige Dubletten anzeigen</button>
+        <span class="dir" style="flex:1;word-break:normal">Vergleicht nur die ${num(d.analysiert)} schon analysierten Videos, ohne weiter einzulesen –
+        dauert meist nur Sekunden bis wenige Minuten. Das Ergebnis ist <b>vorläufig</b>: Dubletten, deren Gegenstück noch
+        nicht analysiert ist, fehlen noch. Verschieben ist trotzdem sicher.</span></div>`;
+    else if (!d.offen && d.gesamt)
+      h += '<div class="dir" style="margin-top:6px">✓ Alle Videos sind analysiert – „Dubletten suchen“ ist in kurzer Zeit fertig.</div>';
+  }
+  $('standBody').innerHTML = h;
+  setStartLabel(d && !st.busy ? d : null);
+}
+function setStartLabel(d){
+  $('startBtn').textContent = d && d.offen && d.analysiert ? `Weiter analysieren & Dubletten suchen (${num(d.offen)} offen)` : 'Dubletten suchen';
+}
 async function stop(){ await api('/api/stop', {}) }
 function toggleReset(){ $('resetbox').hidden = !$('resetbox').hidden }
 async function doReset(level){
@@ -605,7 +731,9 @@ function renderJob(j){
   const p = $('progress');
   if (j.phase === 'bereit' && !j.running) { p.hidden = true; return }
   p.hidden = false;
-  $('phase').textContent = PH[j.phase] || j.phase;
+  const pre = j.mode === 'vorlaeufig';
+  $('phase').textContent = pre && j.phase === 'vergleich' ? 'Vergleiche bisher analysierte Videos …'
+    : pre && j.phase === 'fertig' ? 'Fertig – vorläufiges Ergebnis' : (PH[j.phase] || j.phase);
   $('stopBtn').hidden = !j.running;
   $('startBtn').disabled = j.running;
   let pct = 0, indet = false, left = '', right = '';
@@ -618,7 +746,7 @@ function renderJob(j){
   } else if (j.phase === 'vergleich') {
     pct = 90 + (j.total ? j.done / j.total : 1) * 10;
     left = `${j.done} von ${j.total} Kandidatenpaaren geprüft`;
-  } else if (j.phase === 'fertig') { pct = 100; left = 'Analyse abgeschlossen' }
+  } else if (j.phase === 'fertig') { pct = 100; left = pre ? 'Vergleich der bisher analysierten Videos abgeschlossen' : 'Analyse abgeschlossen' }
   else { pct = 0 }
   $('bar').classList.toggle('indet', indet);
   $('barfill').style.width = pct + '%';
@@ -637,9 +765,10 @@ async function poll(force){
     const st = await api('/api/state');
     if (!S.folders || force) { S = st.settings; renderSettings() }
     renderJob(st.job);
-    if ((lastPhase && lastPhase !== 'fertig' && st.job.phase === 'fertig') || (R === null && st.has_result && !st.job.running)) loadResult();
+    renderStand(st.stand || {}, st.job);
+    if (!st.job.running && st.result_mtime && (!R || R.mtime !== st.result_mtime)) loadResult();
     lastPhase = st.job.phase;
-    timer = setTimeout(poll, st.job.running ? 700 : 4000);
+    timer = setTimeout(poll, st.job.running || st.stand?.busy ? 700 : 4000);
   } catch(e) { timer = setTimeout(poll, 3000) }
 }
 
@@ -684,7 +813,12 @@ function renderResult(keepScroll){
   if (!R || !R.groups) { el.innerHTML = ''; return }
   const waste = R.groups.reduce((a,g) => a + g.files.filter(f => !f.keep).reduce((b,f)=>b+f.size,0), 0);
   const nd = R.groups.reduce((a,g) => a + g.files.length - 1, 0);
-  let h = `<div class="card"><h2>Ergebnis</h2><div class="summary">
+  const sd = R.stand;
+  let h = `<div class="card ${R.vorlaeufig ? 'prelim' : ''}"><h2>${R.vorlaeufig ? 'Vorläufiges Ergebnis' : 'Ergebnis'}</h2>`;
+  if (R.vorlaeufig) h += `<div class="hint" style="margin:0 0 12px">⏳ <b>Vorläufig:</b> Nur ${num(sd.analysiert)} von ${num(sd.gesamt)} Videos
+    sind berücksichtigt, ${num(sd.offen)} sind noch nicht analysiert. Weitere Dubletten können dazukommen, und bestehende Gruppen
+    können noch wachsen. Mit „Weiter analysieren & Dubletten suchen“ geht es dort weiter, wo die Analyse aufgehört hat.</div>`;
+  h += `<div class="summary">
     <div><b>${R.videos}</b>Videos verglichen</div><div><b>${R.groups.length}</b>Dubletten-Gruppen</div>
     <div><b>${nd}</b>überzählige Dateien</div><div><b>${size(waste)}</b>einsparbar</div></div>
     <div class="dir">Stand: ${new Date(R.mtime*1000).toLocaleString('de-DE')} · Grün = beste Version (Auflösung ohne Balken, dann Länge, Bitrate)</div></div>`;
@@ -795,6 +929,7 @@ def main():
                 srv.shutdown()
                 return
     threading.Thread(target=watchdog, daemon=True).start()
+    refresh_status()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

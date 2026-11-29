@@ -35,6 +35,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -243,6 +244,40 @@ def collect_files(folders, min_mb):
                     except OSError:
                         pass
     return sorted(set(files))
+
+
+def analysis_status(files, db, pk, folders):
+    """Zählt, wie viele Videos mit den aktuellen Einstellungen schon analysiert sind.
+
+    analysiert = fertig, fehler = nicht lesbar, offen = fehlt noch,
+    andere = früher mit anderen Einstellungen (z. B. Schnellmodus) analysiert -> zählt als offen.
+    """
+    roots = [os.path.abspath(os.path.expanduser(f)) for f in folders]
+    per = {r: {"ordner": r, "gesamt": 0, "analysiert": 0, "fehler": 0, "offen": 0} for r in roots}
+    tot = {"gesamt": 0, "analysiert": 0, "fehler": 0, "offen": 0, "andere": 0}
+    for p in files:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        row = db.execute("SELECT size, mtime, params, hashes IS NOT NULL, error FROM videos WHERE path=?",
+                         (p,)).fetchone()
+        same_file = row and row[0] == st.st_size and abs(row[1] - st.st_mtime) < 1
+        if same_file and row[2] == pk:
+            kind = "analysiert" if row[3] else "fehler"
+        else:
+            kind = "offen"
+            if same_file:
+                tot["andere"] += 1
+        tot["gesamt"] += 1
+        tot[kind] += 1
+        for r in roots:
+            if p == r or p.startswith(r.rstrip(os.sep) + os.sep):
+                per[r]["gesamt"] += 1
+                per[r][kind] += 1
+                break
+    tot["ordner"] = list(per.values())
+    return tot
 
 
 def fmt_time(s):
@@ -460,7 +495,7 @@ def thumbnail(path, dur):
     return ""
 
 
-def write_reports(vids, groups, parts, args):
+def write_reports(vids, groups, parts, args, stand=None):
     base = os.path.splitext(args.bericht)[0]
     # CSV
     with open(base + ".csv", "w", newline="", encoding="utf-8-sig") as f:
@@ -486,6 +521,8 @@ def write_reports(vids, groups, parts, args):
             "parts": [{"a": info(i), "b": info(j), "ca": round(float(ca), 3), "cb": round(float(cb), 3)}
                       for i, j, ca, cb in parts],
             "csv": os.path.abspath(base + ".csv"),
+            "stand": stand,
+            "vorlaeufig": bool(stand and stand["offen"] > 0),
         }
         with open(args.ergebnis_json, "w", encoding="utf-8") as f:
             json.dump(res, f, ensure_ascii=False)
@@ -526,6 +563,9 @@ tr.keep td:first-child{{border-left:4px solid #3a3}} .tag{{font-weight:600}}
 <div class="sum">{len(vids)} Videos analysiert · <b>{len(groups)} Dubletten-Gruppen</b> ·
 einsparbar: <b>{fmt_size(waste_total)}</b> · {len(parts)} Teil-/Ausschnitt-Beziehungen<br>
 Grün = beste Version (höchste Auflösung, dann Länge, Bitrate). Orange = Dublette.</div>"""]
+    if stand and stand["offen"]:
+        out.append(f"<p style='color:#c80'><b>Vorläufiges Ergebnis:</b> {stand['offen']} von {stand['gesamt']} "
+                   "Videos sind noch nicht analysiert. Weitere Dubletten können dazukommen.</p>")
     for g, (waste, keep, rows) in enumerate(groups, 1):
         out.append(f"<h2>Gruppe {g} · {len(rows)} Dateien · einsparbar {fmt_size(waste)}</h2><table>"
                    "<tr><th></th><th>Datei</th><th>Auflösung</th><th>Dauer</th><th>Größe</th>"
@@ -635,8 +675,16 @@ def main():
     ap.add_argument("--json-fortschritt", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--ergebnis-json", metavar="DATEI", help=argparse.SUPPRESS)
     ap.add_argument("--kein-html", action="store_true", help="keinen HTML-Bericht erzeugen")
+    ap.add_argument("--ohne-analyse", action="store_true",
+                    help="nichts neu analysieren, nur die bereits analysierten Videos vergleichen "
+                         "(vorläufiges Ergebnis, z. B. nach einem Abbruch)")
+    ap.add_argument("--stand", action="store_true",
+                    help="nur anzeigen, wie viele Videos schon analysiert sind, dann beenden")
     ap.add_argument("--rueckgaengig", metavar="LOG", help="Verschieben anhand verschoben.csv rückgängig machen")
     args = ap.parse_args()
+    # Abbrechen muss immer funktionieren – auch wenn das Programm mit ignoriertem
+    # Ctrl+C-Signal gestartet wurde (z. B. aus einem Hintergrundprozess heraus).
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     global JSON_PROGRESS
     JSON_PROGRESS = args.json_fortschritt
 
@@ -655,19 +703,36 @@ def main():
         tgt = os.path.abspath(os.path.expanduser(args.verschieben))
         files = [f for f in files if not f.startswith(tgt + os.sep)]
     db = open_db(args.db)
-    analyse_all(files, db, args)
+    pk = params_key(args)
+    if args.stand:
+        st = analysis_status(files, db, pk, args.ordner)
+        emit(phase="stand", stand=st)
+        print(f"{st['gesamt']} Videos: {st['analysiert']} analysiert, {st['offen']} offen, "
+              f"{st['fehler']} nicht lesbar" +
+              (f" ({st['andere']} davon mit anderen Einstellungen analysiert)" if st["andere"] else ""))
+        for o in st["ordner"]:
+            print(f"  {o['ordner']}: {o['analysiert']}/{o['gesamt']} analysiert, {o['offen']} offen")
+        return
+    if args.ohne_analyse:
+        print("Vergleiche nur bereits analysierte Videos (vorläufiges Ergebnis).")
+    else:
+        analyse_all(files, db, args)
+    stand = analysis_status(files, db, pk, args.ordner)
+    if stand["offen"]:
+        print(f"Hinweis: {stand['offen']} von {stand['gesamt']} Videos sind noch nicht analysiert – "
+              "das Ergebnis ist vorläufig.")
 
     errs = db.execute("SELECT path, error FROM videos WHERE error IS NOT NULL").fetchall()
     errs = [e for e in errs if e[0] in set(files)]
     if errs:
         print(f"\n{len(errs)} Dateien konnten nicht analysiert werden (stehen in der Cache-DB).")
 
-    vids = load_videos(db, files, params_key(args))
+    vids = load_videos(db, files, pk)
     print(f"\nVergleiche {len(vids)} Videos …")
     pairs = find_pairs(vids, args)
     groups, parts = group_pairs(vids, pairs, args)
     print(f"{len(groups)} Dubletten-Gruppen, {len(parts)} Teil-Beziehungen.")
-    write_reports(vids, groups, parts, args)
+    write_reports(vids, groups, parts, args, stand)
     if args.verschieben:
         print()
         move_dupes(vids, groups, args)
