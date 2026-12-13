@@ -58,6 +58,7 @@ xattr -dr com.apple.quarantine /Applications/Video-Dubletten.app
 2. **Dubletten suchen** – ein Fortschrittsbalken zeigt, wie weit die Analyse ist, und wie lange es noch dauert.
 3. **Ergebnis prüfen** – jede Gruppe zeigt Vorschaubilder, Auflösung, Dauer und Größe. Grün = wird behalten, Orange = Dublette. Mit „Diese Version behalten“ wählst du eine andere Datei als Original, mit ▶︎ kannst du ein Video direkt abspielen.
 4. **Auswahl verschieben nach…** – die angehakten Dubletten wandern in einen Ordner deiner Wahl (je Gruppe ein Unterordner). **↶ Rückgängig** holt sie zurück.
+   Ein Fortschrittsbalken zeigt, wie weit das Verschieben ist. Danach bleibt ein **Bericht** stehen: wie viele Dateien verschoben wurden, welche nicht und warum (z. B. schreibgeschütztes NTFS-Laufwerk, fehlende Berechtigung, Ziel voll). Jede Datei wird nach dem Verschieben geprüft. In der Ergebnisliste steht bei jeder Datei „✓ verschoben“ (mit neuem Ort), „✗ nicht verschoben“ oder „nicht gefunden“. „Alle Dubletten auswählen“ gilt für **alle** Gruppen, auch die noch nicht angezeigten.
 
 Tipps:
 

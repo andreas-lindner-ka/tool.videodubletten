@@ -10,6 +10,7 @@ Start:  python3 video_dubletten_app.py
 """
 
 import csv
+import errno
 import hashlib
 import json
 import os
@@ -261,49 +262,216 @@ def thumb_bytes(path, dur):
     return p.stdout
 
 
-def move_files(items, target):
-    """items: [{path, group, keep}] -> verschiebt nach target/Gruppe_NNNN/"""
-    os.makedirs(target, exist_ok=True)
+class Mover:
+    """Verschieben im Hintergrund – mit Fortschritt, Prüfung und Bericht."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancel = False
+        self.running = False
+        self.done = self.total = 0
+        self.bytes_done = self.bytes_total = 0
+        self.file = ""
+        self.target = self.log = None
+        self.moved, self.failed = [], []
+        self.started = self.finished = None
+        self.cancelled = False
+
+    def snapshot(self):
+        with self.lock:
+            return {"running": self.running, "done": self.done, "total": self.total,
+                    "bytes_done": self.bytes_done, "bytes_total": self.bytes_total,
+                    "file": self.file, "target": self.target, "log": self.log,
+                    "moved_count": len(self.moved), "failed": self.failed[-500:],
+                    "failed_count": len(self.failed), "started": self.started,
+                    "finished": self.finished, "cancelled": self.cancelled}
+
+
+MOVER = Mover()
+
+
+def explain_error(e, src=None, target=None):
+    """Technische Fehlermeldung in verständliches Deutsch übersetzen."""
+    no = getattr(e, "errno", None)
+    if no == errno.EROFS:
+        return ("Laufwerk ist schreibgeschützt – oft ist eine externe Platte NTFS-formatiert, "
+                "und macOS kann NTFS nur lesen, nicht verändern.")
+    if no in (errno.EACCES, errno.EPERM):
+        return ("Keine Berechtigung. Datei/Ordner ist schreibgeschützt, oder macOS erlaubt der App den "
+                "Zugriff nicht (Systemeinstellungen → Datenschutz & Sicherheit → Dateien und Ordner bzw. "
+                "Festplattenvollzugriff).")
+    if no == errno.ENOSPC:
+        return "Kein Platz mehr auf dem Ziellaufwerk."
+    if no == errno.ENOENT:
+        return "Datei nicht gefunden – Laufwerk nicht angeschlossen oder Datei schon verschoben/gelöscht?"
+    if no == errno.ENAMETOOLONG:
+        return "Dateiname oder Pfad zu lang für das Ziellaufwerk."
+    if no == errno.EINVAL:
+        return "Ungültiger Dateiname für das Ziellaufwerk (z. B. Sonderzeichen auf FAT/exFAT)."
+    return f"{type(e).__name__}: {e}"
+
+
+def _same_device(a, b):
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def move_worker(items, target):
+    M = MOVER
+    try:
+        os.makedirs(target, exist_ok=True)
+    except Exception as e:
+        with M.lock:
+            M.failed = [{"path": "", "error": "Zielordner kann nicht angelegt werden: " + explain_error(e)}]
+            M.running, M.finished = False, time.time()
+        return
     log_path = os.path.join(target, "verschoben.csv")
+    with M.lock:
+        M.log = log_path
+    s = load_settings()
+    s["last_log"] = log_path
+    logs = [l for l in s.get("move_logs", []) if l != log_path] + [log_path]
+    s["move_logs"] = logs[-50:]
+    save_settings(s)
+
     new = not os.path.exists(log_path)
-    moved, failed = [], []
-    with open(log_path, "a", newline="", encoding="utf-8") as log:
-        w = csv.writer(log, delimiter=";")
-        if new:
-            w.writerow(["alt", "neu", "behalten_in_gruppe"])
-        for it in items:
-            src = it["path"]
-            if not os.path.exists(src):
-                failed.append({"path": src, "error": "nicht mehr vorhanden"})
-                continue
-            gdir = os.path.join(target, f"Gruppe_{int(it['group']):04d}")
+    try:
+        log = open(log_path, "a", newline="", encoding="utf-8")
+    except Exception as e:
+        with M.lock:
+            M.failed = [{"path": "", "error": "Protokoll im Zielordner nicht schreibbar: " + explain_error(e)}]
+            M.running, M.finished = False, time.time()
+        return
+    w = csv.writer(log, delimiter=";")
+    if new:
+        w.writerow(["alt", "neu", "behalten_in_gruppe"])
+
+    def fail(src, msg, size=0):
+        with M.lock:
+            M.failed.append({"path": src, "error": msg})
+            M.done += 1
+            M.bytes_done += size
+
+    for it in items:
+        if M.cancel:
+            break
+        src = it["path"]
+        with M.lock:
+            M.file = src
+        if not os.path.exists(src):
+            fail(src, explain_error(OSError(errno.ENOENT, "")))
+            continue
+        size = os.path.getsize(src)
+        gdir = os.path.join(target, f"Gruppe_{int(it['group']):04d}")
+        try:
             os.makedirs(gdir, exist_ok=True)
-            stem, ext = os.path.splitext(os.path.basename(src))
-            dst, n = os.path.join(gdir, stem + ext), 1
-            while os.path.exists(dst):
-                dst = os.path.join(gdir, f"{stem}_{n}{ext}")
-                n += 1
+        except Exception as e:
+            fail(src, "Zielordner nicht anlegbar: " + explain_error(e), size)
+            continue
+        cross = not _same_device(src, gdir)
+        if cross:
             try:
-                shutil.move(src, dst)
-                w.writerow([src, dst, it.get("keep", "")])
-                log.flush()
-                moved.append(src)
-            except Exception as e:
-                failed.append({"path": src, "error": str(e)})
-    return moved, failed, log_path
+                if shutil.disk_usage(gdir).free < size + 50 * 2**20:
+                    fail(src, "Kein Platz mehr auf dem Ziellaufwerk.", size)
+                    continue
+            except OSError:
+                pass
+        stem, ext = os.path.splitext(os.path.basename(src))
+        dst, n = os.path.join(gdir, stem + ext), 1
+        while os.path.exists(dst):
+            dst = os.path.join(gdir, f"{stem}_{n}{ext}")
+            n += 1
+        try:
+            shutil.move(src, dst)
+        except Exception as e:
+            # halb kopierte Datei am Ziel aufräumen, Original ist noch da
+            if cross and os.path.exists(src) and os.path.exists(dst):
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+            msg = explain_error(e)
+            if os.path.exists(dst) and os.path.exists(src):
+                msg += " (Kopie liegt im Ziel, Original konnte nicht gelöscht werden)"
+            fail(src, msg, size)
+            continue
+        # Prüfen, ob es wirklich geklappt hat
+        if not os.path.exists(dst) or os.path.getsize(dst) != size:
+            fail(src, "Prüfung fehlgeschlagen: Datei im Ziel fehlt oder hat falsche Größe.", size)
+            continue
+        w.writerow([src, dst, it.get("keep", "")])
+        log.flush()
+        with M.lock:
+            M.moved.append({"path": src, "new": dst})
+            M.done += 1
+            M.bytes_done += size
+        if os.path.exists(src):
+            fail_note = "Kopie liegt im Ziel, aber das Original existiert noch."
+            with M.lock:
+                M.failed.append({"path": src, "error": fail_note})
+    log.close()
+    with M.lock:
+        M.running = False
+        M.cancelled = M.cancel
+        M.file = ""
+        M.finished = time.time()
+    # Bericht dauerhaft merken (übersteht Neustart der App)
+    s = load_settings()
+    snap = MOVER.snapshot()
+    s["last_move"] = {k: snap[k] for k in ("target", "log", "moved_count", "failed", "failed_count",
+                                           "done", "total", "finished", "cancelled", "started")}
+    save_settings(s)
+
+
+def start_move(items, target):
+    M = MOVER
+    with M.lock:
+        if M.running:
+            return False
+        M.__init__()
+        M.running = True
+        M.total = len(items)
+        M.bytes_total = sum(os.path.getsize(i["path"]) for i in items if os.path.exists(i["path"]))
+        M.target = target
+        M.started = time.time()
+    threading.Thread(target=move_worker, args=(items, target), daemon=True).start()
+    return True
+
+
+def moved_map():
+    """alt -> neu aus allen bekannten Verschiebe-Protokollen."""
+    s = load_settings()
+    out = {}
+    for lp in s.get("move_logs", []) + ([s["last_log"]] if s.get("last_log") else []):
+        try:
+            with open(lp, encoding="utf-8") as f:
+                for row in list(csv.reader(f, delimiter=";"))[1:]:
+                    if len(row) >= 2:
+                        out[row[0]] = row[1]
+        except OSError:
+            pass
+    return out
 
 
 def undo_moves(log_path):
     with open(log_path, encoding="utf-8") as f:
         rows = list(csv.reader(f, delimiter=";"))[1:]
-    back = 0
+    back, failed = 0, []
     for old, new, *_ in reversed(rows):
         if os.path.exists(new) and not os.path.exists(old):
-            os.makedirs(os.path.dirname(old), exist_ok=True)
-            shutil.move(new, old)
-            back += 1
-    os.rename(log_path, log_path + f".rueckgaengig_{int(time.time())}")
-    return back
+            try:
+                os.makedirs(os.path.dirname(old), exist_ok=True)
+                shutil.move(new, old)
+                back += 1
+            except Exception as e:
+                failed.append({"path": old, "error": explain_error(e)})
+        elif not os.path.exists(new) and not os.path.exists(old):
+            failed.append({"path": old, "error": "Weder am alten noch am neuen Ort zu finden."})
+    if not failed:
+        os.rename(log_path, log_path + f".rueckgaengig_{int(time.time())}")
+    return back, failed
 
 
 # --------------------------------------------------------------------------
@@ -347,16 +515,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"job": JOB.snapshot(), "settings": load_settings(),
                                    "has_result": os.path.exists(RESULT),
                                    "result_mtime": os.path.getmtime(RESULT) if os.path.exists(RESULT) else None,
-                                   "stand": stand})
+                                   "stand": stand, "move": MOVER.snapshot(),
+                                   "last_move": load_settings().get("last_move")})
         if u.path == "/api/result":
             if not os.path.exists(RESULT):
                 return self.send(200, {})
             with open(RESULT, encoding="utf-8") as f:
                 res = json.load(f)
             res["mtime"] = os.path.getmtime(RESULT)
+            mm = moved_map()
             for g in res.get("groups", []):
                 for fl in g["files"]:
                     fl["exists"] = os.path.exists(fl["path"])
+                    if not fl["exists"]:
+                        nw = mm.get(fl["path"])
+                        if nw and os.path.exists(nw):
+                            fl["status"], fl["new"] = "verschoben", nw
+                        else:
+                            fl["status"] = "fehlt"
             return self.send(200, res)
         if u.path == "/api/thumb":
             path = qs.get("p", [""])[0]
@@ -429,10 +605,18 @@ class Handler(BaseHTTPRequestHandler):
             for it in data["items"]:
                 if it["path"].startswith(target.rstrip("/") + "/"):
                     return self.send(400, {"error": "Mindestens eine Datei liegt bereits im Zielordner."})
-            moved, failed, log = move_files(data["items"], target)
-            s["last_log"] = log
+            if JOB.running:
+                return self.send(409, {"error": "Bitte warten, bis die Suche fertig ist."})
+            if not start_move(data["items"], target):
+                return self.send(409, {"error": "Es wird bereits verschoben."})
+            return self.send(200, {"started": True, "target": target})
+        if path == "/api/move_stop":
+            MOVER.cancel = True
+            return self.send(200, {"ok": True})
+        if path == "/api/move_dismiss":
+            s.pop("last_move", None)
             save_settings(s)
-            return self.send(200, {"moved": moved, "failed": failed, "log": log, "target": target})
+            return self.send(200, {"ok": True})
         if path == "/api/reset":
             if JOB.running:
                 return self.send(409, {"error": "Bitte zuerst die laufende Suche abbrechen."})
@@ -441,11 +625,14 @@ class Handler(BaseHTTPRequestHandler):
                 if os.path.exists(f):
                     os.remove(f)
             if level in ("alles", "cache"):
-                keep_log = load_settings().get("last_log")   # "Rückgängig" soll weiter gehen
+                old = load_settings()   # "Rückgängig" und Verschiebe-Status sollen erhalten bleiben
                 if os.path.exists(SETTINGS):
                     os.remove(SETTINGS)
-                if keep_log:
-                    s2 = load_settings(); s2["last_log"] = keep_log; save_settings(s2)
+                s2 = load_settings()
+                for k in ("last_log", "move_logs", "last_move"):
+                    if old.get(k):
+                        s2[k] = old[k]
+                save_settings(s2)
                 shutil.rmtree(os.path.join(SUPPORT, "thumbs"), ignore_errors=True)
                 os.makedirs(os.path.join(SUPPORT, "thumbs"), exist_ok=True)
             if level == "cache":
@@ -461,10 +648,15 @@ class Handler(BaseHTTPRequestHandler):
             log = s.get("last_log")
             if not log or not os.path.exists(log):
                 return self.send(400, {"error": "Nichts zum Rückgängigmachen."})
-            back = undo_moves(log)
-            s["last_log"] = None
+            if MOVER.running:
+                return self.send(409, {"error": "Bitte warten, bis das Verschieben fertig ist."})
+            back, failed = undo_moves(log)
+            if not failed:
+                s["last_log"] = None
+                s["move_logs"] = [l for l in s.get("move_logs", []) if l != log]
+                s.pop("last_move", None)
             save_settings(s)
-            return self.send(200, {"back": back})
+            return self.send(200, {"back": back, "failed": failed})
         return self.send(404, {"error": "not found"})
 
 
@@ -558,6 +750,14 @@ details summary{cursor:pointer;color:var(--mut);margin:16px 0 8px}
 .hint{margin-top:10px;padding:8px 12px;border-radius:8px;font-size:12.5px;
 background:color-mix(in srgb,var(--warn) 12%,transparent)}
 .prelim{border-left:4px solid var(--warn)}
+.file.missing{opacity:.55}
+.tag.err{background:var(--red);color:#fff}
+.tag.okm{background:var(--ok);color:#fff}
+.ferr{color:var(--red);font-size:12px;margin-top:3px}
+.mvok{border-left:4px solid var(--ok)} .mvbad{border-left:4px solid var(--red)}
+.flist{max-height:260px;overflow:auto;margin:8px 0 0;padding:0;list-style:none;font-size:12px}
+.flist li{padding:5px 0;border-bottom:1px solid var(--line)}
+.flist li b{word-break:break-all}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1d1d1f;color:#fff;
 padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .3s;pointer-events:none;z-index:9;max-width:80%}
 .toast.on{opacity:.95}
@@ -624,6 +824,8 @@ padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .3s;pointer-ev
   <div id="standBody" style="margin-top:8px"></div>
 </section>
 
+<section class="card" id="moveCard" hidden></section>
+
 <section id="results"></section>
 </main>
 <div class="toast" id="toast"></div>
@@ -631,6 +833,7 @@ padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .3s;pointer-ev
 <script>
 const T = "__TOKEN__";
 let S = {}, R = null, shown = 50, gone = new Set(), lastPhase = null;
+let unsel = new Set(), MV = null, LM = null, wasMoving = false, failMap = new Map();
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path, body) {
@@ -768,19 +971,35 @@ async function poll(force){
     renderStand(st.stand || {}, st.job);
     if (!st.job.running && st.result_mtime && (!R || R.mtime !== st.result_mtime)) loadResult();
     lastPhase = st.job.phase;
-    timer = setTimeout(poll, st.job.running || st.stand?.busy ? 700 : 4000);
+    MV = st.move; LM = st.last_move;
+    failMap = new Map((LM?.failed || []).map(f => [f.path, f.error]));
+    renderMove();
+    if (wasMoving && !MV.running) { loadResult(true); const l = LM || {};
+      toast(l.failed_count ? `Verschieben fertig – ${l.failed_count} Problem(e), siehe Bericht` : `Verschieben fertig – ${l.moved_count||0} Dateien`, 6000) }
+    wasMoving = MV.running;
+    timer = setTimeout(poll, st.job.running || st.stand?.busy || MV.running ? 700 : 4000);
   } catch(e) { timer = setTimeout(poll, 3000) }
 }
 
-async function loadResult(){ R = await api('/api/result'); shown = 50; renderResult() }
+async function loadResult(keep){ R = await api('/api/result'); gone.clear();
+  if (!keep) { shown = 50; unsel.clear() } renderResult(keep) }
 
-function selected(){ return [...document.querySelectorAll('.mv:checked')].map(c => c.dataset.path) }
+const movable = f => !f.keep && f.exists !== false && !gone.has(f.path);
+function selItems(){
+  const out = [];
+  (R?.groups || []).forEach((g, gi) => g.files.forEach(f => {
+    if (movable(f) && !unsel.has(f.path)) out.push({path:f.path, group:gi+1, keep:g.keep, size:f.size, gi}) }));
+  return out;
+}
+function selected(){ return selItems().map(i => i.path) }
+function toggleSel(cb){ cb.checked ? unsel.delete(cb.dataset.path) : unsel.add(cb.dataset.path); updSel() }
 function updSel(){
-  const sel = selected(), groups = R?.groups || [];
-  let bytes = 0; const set = new Set(sel);
-  groups.forEach(g => g.files.forEach(f => { if (set.has(f.path)) bytes += f.size }));
-  $('selInfo').textContent = sel.length ? `${sel.length} ausgewählt · ${size(bytes)}` : 'nichts ausgewählt';
-  $('moveBtn').disabled = !sel.length;
+  const it = selItems();
+  const bytes = it.reduce((a, i) => a + i.size, 0);
+  const hidden = it.filter(i => i.gi >= shown).length;
+  $('selInfo').textContent = it.length ? `${num(it.length)} ausgewählt · ${size(bytes)}`
+    + (hidden ? ` (davon ${num(hidden)} in noch nicht angezeigten Gruppen)` : '') : 'nichts ausgewählt';
+  $('moveBtn').disabled = !it.length || (MV && MV.running);
 }
 function setKeep(gi, path){
   const g = R.groups[gi], nk = g.files.find(f => f.path === path), ok = g.files.find(f => f.keep);
@@ -789,21 +1008,30 @@ function setKeep(gi, path){
   renderResult(true);
 }
 function fileRow(f, gi){
-  const isGone = gone.has(f.path) || f.exists === false;
+  const isGone = gone.has(f.path) || f.status === 'verschoben';
+  const isMissing = !isGone && f.exists === false;
+  const ferr = failMap.get(f.path);
+  const J = x => JSON.stringify(x).replace(/'/g,"&#39;");
   const tags = [
     f.keep ? '<span class="tag best">behalten</span>' : `<span class="tag dup">Dublette · ${Math.round(f.sim*100)} %</span>`,
     `<span class="tag">${f.width}×${f.height}</span>`, `<span class="tag">${dur(f.duration)}</span>`,
     `<span class="tag">${size(f.size)}</span>`, `<span class="tag">${esc(f.codec)}</span>`,
     f.bitrate ? `<span class="tag">${Math.round(f.bitrate/1000)} kb/s</span>` : '',
-    f.area && f.area < 0.92 ? '<span class="tag">schwarze Balken</span>' : ''].join('');
+    f.area && f.area < 0.92 ? '<span class="tag">schwarze Balken</span>' : '',
+    isGone ? '<span class="tag okm">✓ verschoben</span>' : '',
+    isMissing ? '<span class="tag err">nicht gefunden</span>' : '',
+    ferr && !isGone ? '<span class="tag err">✗ nicht verschoben</span>' : ''].join('');
   const q = `/api/thumb?t=${T}&p=${encodeURIComponent(f.path)}&d=${f.duration}`;
-  return `<div class="file ${f.keep?'keep':''} ${isGone?'gone':''}">
-    <div>${f.keep||isGone ? '' : `<input type="checkbox" class="mv" data-path="${esc(f.path)}" data-g="${gi}" checked onchange="updSel()">`}</div>
+  return `<div class="file ${f.keep?'keep':''} ${isGone?'gone':''} ${isMissing?'missing':''}">
+    <div>${f.keep||isGone||isMissing||gi<0 ? '' : `<input type="checkbox" class="mv" data-path="${esc(f.path)}" data-g="${gi}" ${unsel.has(f.path)?'':'checked'} onchange="toggleSel(this)">`}</div>
     <img loading="lazy" src="${q}" onerror="this.style.visibility='hidden'">
     <div><div class="name">${esc(base(f.path))}</div><div class="dir">${esc(dirn(f.path))}</div>
       <div class="meta">${tags}</div>
-      ${!f.keep && !isGone ? `<button class="keepbtn" onclick='setKeep(${gi}, ${JSON.stringify(f.path).replace(/'/g,"&#39;")})'>Diese Version behalten</button>` : ''}</div>
-    <div class="acts">${isGone ? '<span class="dir">verschoben</span>' :
+      ${isGone && f.new ? `<div class="dir">→ ${esc(f.new)}</div>` : ''}
+      ${isMissing ? '<div class="ferr">Datei ist am alten Ort nicht vorhanden – Laufwerk nicht angeschlossen, oder außerhalb der App verschoben/gelöscht.</div>' : ''}
+      ${ferr && !isGone ? `<div class="ferr">${esc(ferr)}</div>` : ''}
+      ${!f.keep && !isGone && !isMissing && gi >= 0 ? `<button class="keepbtn" onclick='setKeep(${gi}, ${JSON.stringify(f.path).replace(/'/g,"&#39;")})'>Diese Version behalten</button>` : ''}</div>
+    <div class="acts">${isGone ? (f.new ? `<button onclick='api("/api/reveal",{path:${J(f.new)}})'>Im Finder (neu)</button>` : '') : isMissing ? '' :
       `<button onclick='api("/api/open",{path:${JSON.stringify(f.path).replace(/'/g,"&#39;")}})'>▶︎ Abspielen</button>
        <button onclick='api("/api/reveal",{path:${JSON.stringify(f.path).replace(/'/g,"&#39;")}})'>Im Finder</button>`}</div>
   </div>`;
@@ -813,6 +1041,8 @@ function renderResult(keepScroll){
   if (!R || !R.groups) { el.innerHTML = ''; return }
   const waste = R.groups.reduce((a,g) => a + g.files.filter(f => !f.keep).reduce((b,f)=>b+f.size,0), 0);
   const nd = R.groups.reduce((a,g) => a + g.files.length - 1, 0);
+  const nMoved = R.groups.reduce((a,g) => a + g.files.filter(f => f.status === 'verschoben').length, 0);
+  const nMiss = R.groups.reduce((a,g) => a + g.files.filter(f => f.status === 'fehlt').length, 0);
   const sd = R.stand;
   let h = `<div class="card ${R.vorlaeufig ? 'prelim' : ''}"><h2>${R.vorlaeufig ? 'Vorläufiges Ergebnis' : 'Ergebnis'}</h2>`;
   if (R.vorlaeufig) h += `<div class="hint" style="margin:0 0 12px">⏳ <b>Vorläufig:</b> Nur ${num(sd.analysiert)} von ${num(sd.gesamt)} Videos
@@ -820,12 +1050,15 @@ function renderResult(keepScroll){
     können noch wachsen. Mit „Weiter analysieren & Dubletten suchen“ geht es dort weiter, wo die Analyse aufgehört hat.</div>`;
   h += `<div class="summary">
     <div><b>${R.videos}</b>Videos verglichen</div><div><b>${R.groups.length}</b>Dubletten-Gruppen</div>
-    <div><b>${nd}</b>überzählige Dateien</div><div><b>${size(waste)}</b>einsparbar</div></div>
+    <div><b>${nd}</b>überzählige Dateien</div><div><b>${size(waste)}</b>einsparbar</div>
+    ${nMoved ? `<div><b style="color:var(--ok)">${num(nMoved)}</b>schon verschoben</div>` : ''}
+    ${nMiss ? `<div><b style="color:var(--red)">${num(nMiss)}</b>nicht gefunden</div>` : ''}</div>
+    ${nMiss ? `<div class="hint" style="margin:0 0 10px">⚠️ ${num(nMiss)} Dateien sind am gespeicherten Ort nicht vorhanden. Meist ist ein externes Laufwerk nicht angeschlossen. Sie werden beim Verschieben übersprungen.</div>` : ''}
     <div class="dir">Stand: ${new Date(R.mtime*1000).toLocaleString('de-DE')} · Grün = beste Version (Auflösung ohne Balken, dann Länge, Bitrate)</div></div>`;
   if (!R.groups.length) h += '<div class="card empty">Keine Dubletten gefunden 🎉</div>';
   else {
     h += `<div class="toolbar">
-      <button onclick="selAll(true)">Alle Dubletten auswählen</button>
+      <button onclick="selAll(true)">Alle Dubletten auswählen (alle Gruppen)</button>
       <button onclick="selAll(false)">Auswahl aufheben</button>
       <button class="primary" id="moveBtn" onclick="move()">Auswahl verschieben nach…</button>
       <button onclick="undo()">↶ Rückgängig</button>
@@ -852,25 +1085,80 @@ function renderResult(keepScroll){
   const y = window.scrollY; el.innerHTML = h; if (keepScroll) window.scrollTo(0, y);
   if (R.groups.length) updSel();
 }
-function selAll(on){ document.querySelectorAll('.mv').forEach(c => c.checked = on); updSel() }
+function selAll(on){
+  unsel.clear();
+  if (!on) R.groups.forEach(g => g.files.forEach(f => { if (movable(f)) unsel.add(f.path) }));
+  document.querySelectorAll('.mv').forEach(c => c.checked = on); updSel() }
 async function move(){
-  const sel = new Set(selected());
-  if (!sel.size) return;
-  const items = [];
-  R.groups.forEach((g, gi) => g.files.forEach(f => { if (sel.has(f.path)) items.push({path:f.path, group:gi+1, keep:g.keep}) }));
-  // Achtung: nur die angezeigten Gruppen haben Checkboxen
+  const it = selItems();
+  if (!it.length) return;
+  const bytes = it.reduce((a, i) => a + i.size, 0);
+  const groups = new Set(it.map(i => i.gi)).size, hidden = it.filter(i => i.gi >= shown).length;
+  if (!confirm(`${num(it.length)} Dateien (${size(bytes)}) aus ${num(groups)} Gruppen verschieben?`
+    + (hidden ? `\n\nAchtung: ${num(hidden)} davon stehen in Gruppen, die du noch nicht angesehen hast.` : '')
+    + `\n\nIm nächsten Schritt wählst du den Zielordner. Liegt er auf einem anderen Laufwerk, wird jede Datei kopiert und danach gelöscht – das kann dauern.`)) return;
   try {
-    const r = await api('/api/move', {items});
+    const r = await api('/api/move', {items: it.map(({path, group, keep}) => ({path, group, keep}))});
     if (r.cancelled) return;
-    r.moved.forEach(p => gone.add(p));
-    toast(`${r.moved.length} Dateien nach „${base(r.target)}“ verschoben` + (r.failed.length ? ` · ${r.failed.length} fehlgeschlagen` : ''), 5000);
-    renderResult(true);
+    wasMoving = true; poll();
   } catch(e){ alert(e.message) }
 }
+async function stopMove(){ await api('/api/move_stop', {}); toast('Wird nach der aktuellen Datei angehalten …') }
+async function dismissMove(){ await api('/api/move_dismiss', {}); LM = null; failMap.clear(); renderMove(); renderResult(true) }
+function renderMove(){
+  const el = $('moveCard'), J = x => JSON.stringify(x).replace(/'/g,"&#39;");
+  if (MV && MV.running) {
+    const pct = MV.bytes_total ? MV.bytes_done / MV.bytes_total * 100 : (MV.total ? MV.done / MV.total * 100 : 0);
+    const el_t = Date.now()/1000 - MV.started;
+    const eta = MV.bytes_done > 0 && MV.bytes_done < MV.bytes_total ? el_t * (MV.bytes_total / MV.bytes_done - 1) : null;
+    el.className = 'card'; el.hidden = false;
+    el.innerHTML = `<div class="row"><div class="phase" style="flex:1">Verschiebe Dubletten …</div>
+      <button class="danger" onclick="stopMove()">Anhalten</button></div>
+      <div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div>
+      <div class="pinfo"><span>${num(MV.done)} von ${num(MV.total)} Dateien · ${size(MV.bytes_done)} von ${size(MV.bytes_total)}
+        ${MV.moved_count ? ` · <span style="color:var(--ok)">✓ ${num(MV.moved_count)}</span>` : ''}
+        ${MV.failed_count ? ` · <span style="color:var(--red)">✗ ${num(MV.failed_count)}</span>` : ''}</span>
+        <span>${eta != null ? 'Restzeit ca. ' + dur(eta) + ' · ' : ''}läuft seit ${dur(el_t)}</span></div>
+      <div class="cur">▸ ${esc(MV.file || '')}</div>
+      <div class="dir" style="margin-top:4px">Ziel: ${esc(MV.target || '')}</div>`;
+    $('hdr').textContent = `${Math.round(pct)} %`;
+    if ($('moveBtn')) $('moveBtn').disabled = true;
+    return;
+  }
+  if (!LM) { el.hidden = true; return }
+  const ok = LM.moved_count || 0, bad = LM.failed_count || 0;
+  el.className = 'card ' + (bad ? 'mvbad' : 'mvok'); el.hidden = false;
+  let h = `<div class="row"><h2 style="flex:1;margin:0">${bad ? '⚠️' : '✓'} Letztes Verschieben${LM.cancelled ? ' (angehalten)' : ''}</h2>
+    <button onclick="dismissMove()" title="Bericht ausblenden">✕</button></div>
+    <div class="summary" style="margin-top:10px">
+      <div><b style="color:var(--ok)">${num(ok)}</b>erfolgreich verschoben</div>
+      <div><b style="color:${bad ? 'var(--red)' : 'inherit'}">${num(bad)}</b>fehlgeschlagen</div>
+      ${LM.cancelled ? `<div><b>${num((LM.total||0) - (LM.done||0))}</b>nicht mehr versucht</div>` : ''}</div>
+    <div class="dir">${LM.finished ? new Date(LM.finished*1000).toLocaleString('de-DE') + ' · ' : ''}Ziel: ${esc(LM.target || '')}</div>
+    <div class="row" style="margin-top:10px">
+      ${LM.target ? `<button onclick='api("/api/open",{path:${J(LM.target)}})'>Zielordner öffnen</button>` : ''}
+      ${LM.log ? `<button onclick='api("/api/reveal",{path:${J(LM.log)}})'>Protokoll (verschoben.csv) zeigen</button>` : ''}
+      ${ok ? '<button onclick="undo()">↶ Rückgängig</button>' : ''}</div>`;
+  if (bad) {
+    const reasons = {};
+    LM.failed.forEach(f => reasons[f.error] = (reasons[f.error] || 0) + 1);
+    h += `<div class="hint" style="background:color-mix(in srgb,var(--red) 10%,transparent)"><b>Gründe:</b><br>` +
+      Object.entries(reasons).sort((a,b) => b[1]-a[1]).map(([e,n]) => `${num(n)} × ${esc(e)}`).join('<br>') + '</div>';
+    h += `<details><summary>Alle ${num(bad)} fehlgeschlagenen Dateien anzeigen</summary><ul class="flist">` +
+      LM.failed.map(f => `<li><b>${esc(base(f.path) || '–')}</b><div class="dir">${esc(dirn(f.path))}</div><div class="ferr">${esc(f.error)}</div></li>`).join('') +
+      (bad > LM.failed.length ? `<li class="dir">… und ${num(bad - LM.failed.length)} weitere</li>` : '') + '</ul></details>';
+  }
+  el.innerHTML = h;
+}
 async function undo(){
-  if (!confirm('Letztes Verschieben rückgängig machen?')) return;
-  try { const r = await api('/api/undo', {}); gone.clear(); toast(`${r.back} Dateien zurückverschoben`); loadResult() }
-  catch(e){ alert(e.message) }
+  if (!confirm('Letztes Verschieben rückgängig machen? Die Dateien wandern an ihren alten Ort zurück.')) return;
+  try {
+    const r = await api('/api/undo', {});
+    if (r.failed && r.failed.length) alert(`${r.back} Dateien zurückverschoben, ${r.failed.length} nicht:\n\n` +
+      r.failed.slice(0, 15).map(f => `• ${base(f.path)}: ${f.error}`).join('\n'));
+    else toast(`${r.back} Dateien zurückverschoben`, 5000);
+    loadResult(true); poll();
+  } catch(e){ alert(e.message) }
 }
 poll(true);
 </script></body></html>"""
